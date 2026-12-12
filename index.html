@@ -9330,6 +9330,8 @@ const publicKey=window.PANEL_CONFIG?.key||'';
 let session=null,profile='',scope='',allowed=[],lastUpdate='',syncing=false,saving=false;
 let renewInProgress=null;
 const isAdmin=()=>profile==='admin';
+let uploadGranted=false;
+const canUpload=()=>isAdmin()||(profile==='cliente'&&uploadGranted);
 const permittedCompanies=()=>allowed.length===2?['Ambas',...allowed]:allowed;
 async function callAPI(route,body,token){
  const headers={apikey:publicKey,'Content-Type':'application/json'};
@@ -9356,6 +9358,7 @@ async function rpc(name,payload){
  catch(e){if(e.status===401||e.status===403)lockPanel(e.message);throw e}
 }
 function lockPanel(reason){
+ uploadGranted=false;
  session=null;profile='';scope='';allowed=[];base=blank();activeRows=[];sortedRows=[];
  charts.forEach(chart=>chart.destroy());charts=[];
  $('workspace').hidden=true;$('access').hidden=false;$('loginError').textContent=reason;
@@ -9364,7 +9367,8 @@ function lockPanel(reason){
  $('search').value='';$('tip').hidden=true;resetRange();section='summary';
 }
 function stamp(){
- $('lastSync').textContent=(isAdmin()?'Administrador':'Consulta')+' · Sincronizado '+new Date().toLocaleTimeString('es-EC',{hour:'2-digit',minute:'2-digit'});
+ const roleLabel=isAdmin()?'Administrador':canUpload()?'Consulta y carga':'Consulta';
+ $('lastSync').textContent=roleLabel+' · Sincronizado '+new Date().toLocaleTimeString('es-EC',{hour:'2-digit',minute:'2-digit'});
 }
 async function sync(force=false){
  if(!session||syncing||saving||busy||$('modal').open)return;
@@ -9380,7 +9384,8 @@ async function sync(force=false){
    lastUpdate=response.updated;
    base={...blank(),...response.data,revision:response.revision};
    if(!allowed.length)throw Error('Tu cuenta no tiene empresas asignadas.');
-   $('load').hidden=!isAdmin();$('access').hidden=true;$('workspace').hidden=false;
+   uploadGranted=response.can_upload===true;
+   $('load').hidden=!canUpload();$('access').hidden=true;$('workspace').hidden=false;
    if(changed){
     resetRange();company=permittedCompanies()[0];$('search').value='';
     $('detailtable').replaceChildren();$('logs').replaceChildren();$('reconciliation').replaceChildren();
@@ -9407,6 +9412,24 @@ async function commit(next){
  }catch(e){
   if(e.status)throw e;
   throw Error('No se confirmó el guardado. Actualiza la vista y revisa el control de carga antes de reintentar.')
+ }finally{saving=false}
+}
+// La cuenta de carga envía únicamente las operaciones nuevas de un archivo.
+async function saveImport(next,added,log,mapping){
+ if(isAdmin())return commit(next);
+ if(!session||!canUpload()||saving)throw Error('Carga no disponible para esta cuenta.');
+ saving=true;
+ try{
+  const result=await rpc('panel_agregar',{
+   esperada:base.revision,filas:added,informe:log,mapeos_nuevos:mapping
+  });
+  if(!session)throw Error('Sesión cerrada.');
+  base={...next,logs:base.logs.concat(result.log),revision:result.revision};
+  lastUpdate=result.updated;
+  stamp();
+ }catch(e){
+  if(e.status===409||e.status===403||e.status===401)throw e;
+  throw Error('No se confirmó la carga. Actualiza el panel y revisa las operaciones antes de reintentar.');
  }finally{saving=false}
 }
 $('login').onsubmit=async e=>{
@@ -9578,12 +9601,12 @@ function processRows(source,name,state){
  log.firms=Array.from(companies);return {added,log}
 }
 let busy=false;
-async function importFiles(files){if(!isAdmin()||busy||saving)return;busy=true;const results=[];let addedTotal=0;
- try{for(const file of files){let sheets;try{const buf=await file.arrayBuffer();if(!/\.(csv|xlsx)$/i.test(file.name))throw Error('Extensión no compatible.');sheets=(/\.csv$/i.test(file.name)?[csvSheet(buf)]:await readExcel(buf)).map(s=>({...s,rows:s.rows.filter(populated)})).filter(s=>s.rows.length);if(!sheets.length)throw Error('Archivo vacío.')}catch(e){const log=makeLog(file.name);log.error=e.message;await commit({...base,logs:[...base.logs,log]});results.push(file.name+' · '+e.message);continue}
+async function importFiles(files){if(!canUpload()||busy||saving)return;busy=true;const results=[];let addedTotal=0;
+ try{for(const file of files){let sheets;try{const buf=await file.arrayBuffer();if(!/\.(csv|xlsx)$/i.test(file.name))throw Error('Extensión no compatible.');sheets=(/\.csv$/i.test(file.name)?[csvSheet(buf)]:await readExcel(buf)).map(s=>({...s,rows:s.rows.filter(populated)})).filter(s=>s.rows.length);if(!sheets.length)throw Error('Archivo vacío.')}catch(e){const log=makeLog(file.name);log.error=e.message;await saveImport({...base,logs:[...base.logs,log]},[],log,{});results.push(file.name+' · '+e.message);continue}
  const config=await mappingDialog(file.name,sheets);if(!config){results.push(file.name+' · omitido');continue}
  const {added,log}=processRows(config,file.name,base),next={...base,demo:base.demo&&!added.length,rows:base.rows.concat(added),maps:{...base.maps,[config.sig]:config.map},logs:base.logs.concat(log)};
- await commit(next);addedTotal+=added.length;results.push(file.name+' · '+added.length+' incorporadas, '+log.rejected.length+' descartadas')}
- if(addedTotal){resetRange();company='Ambas'}msg(results.join(' | '));render()
+ await saveImport(next,added,log,{[config.sig]:config.map});addedTotal+=added.length;results.push(file.name+' · '+added.length+' incorporadas, '+log.rejected.length+' descartadas')}
+ if(addedTotal){resetRange();company=permittedCompanies()[0]}msg(results.join(' | '));render()
  }catch(e){msg(e.message);render()}finally{busy=false;$('files').value=''}
 }
 
